@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 (2026-12-07)
 
 - **Self-hosted services on your tailnet over plain http.** A key's base URL can now be `http://` when the machine is on your tailnet (for example a local model server at `http://model-server:8000`), since Tailscale already encrypts that traffic. Every address the name resolves to must be a tailnet address (100.64.0.0/10 or fd7a:115c:a1e0::/48), and the connection is pinned to the address checked; plain http to anywhere else is still refused.
 
