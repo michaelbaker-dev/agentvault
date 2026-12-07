@@ -1326,6 +1326,7 @@ mod fake {
         let state: FakeRef = Default::default();
         let app = Router::new().fallback(handle).with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        crate::proxy::test_fakes::register(listener.local_addr().unwrap());
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let ep = crate::rotate::Endpoints {
@@ -3473,4 +3474,40 @@ async fn google_keys_are_checked_against_gemini_and_sk_ant_usr_keys_are_anthropi
     }
     let usr = format!("sk-ant-usr-{}", "u".repeat(95));
     assert_eq!(crate::providers::detect(&usr, "").map(|p| p.id), Some("anthropic"));
+}
+
+#[tokio::test]
+async fn plain_http_addresses_are_for_tailnet_machines_only() {
+    let app = test_app();
+    let s = setup(&app).await;
+    add(&app, &s, "LOCAL_LLM_KEY", &fake("omlx-", 'x', 24)).await;
+    let set = |base: &'static str| {
+        let app = app.clone();
+        let h: Vec<(String, String)> = s.hdrs().iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        async move {
+            let h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            call(
+                &app,
+                LAPTOP,
+                "PATCH",
+                "/v1/secrets/LOCAL_LLM_KEY",
+                &h,
+                Some(json!({ "proxy": { "base_url": base } })),
+            )
+            .await
+        }
+    };
+    // A machine on the tailnet, by address: accepted.
+    let r = set("http://100.101.102.103:8000").await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    // Plain http anywhere else is refused when it's set...
+    let r = set("http://192.168.1.5:8000").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body["error"].as_str().unwrap().contains("tailnet"), "{:?}", r.body);
+    // ...or, for a name, when it's used: the key is never sent.
+    let r = set("http://localhost:1").await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = call(&app, LAPTOP, "GET", "/v1/proxy/LOCAL_LLM_KEY/v1/models", &s.hdrs(), None).await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY);
+    assert!(r.body["error"].as_str().unwrap().contains("isn't on your tailnet"), "{:?}", r.body);
 }

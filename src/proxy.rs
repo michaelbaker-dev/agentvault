@@ -158,11 +158,24 @@ pub struct Target {
     pub auth: Auth,
 }
 
-/// Validates an owner-supplied proxy base URL.
+/// Validates an owner-supplied proxy base URL: https, or plain http to a
+/// machine on the tailnet (whose WireGuard tunnel encrypts it). A name in an
+/// http URL is checked when it's used, by [`client_for`].
 pub fn validate_base_url(s: &str) -> Result<Url, String> {
     let u = Url::parse(s.trim()).map_err(|e| format!("invalid URL: {e}"))?;
-    if u.scheme() != "https" {
-        return Err("proxy base URL must use https".into());
+    match u.scheme() {
+        "https" => {}
+        "http" => {
+            let ip = match u.host() {
+                Some(url::Host::Ipv4(v)) => Some(std::net::IpAddr::V4(v)),
+                Some(url::Host::Ipv6(v)) => Some(std::net::IpAddr::V6(v)),
+                _ => None,
+            };
+            if ip.is_some_and(|ip| !tailnet_ip(ip)) {
+                return Err(HTTP_OFF_TAILNET.into());
+            }
+        }
+        _ => return Err("proxy base URL must use https".into()),
     }
     if u.host_str().is_none() || !u.username().is_empty() || u.password().is_some() {
         return Err("proxy base URL needs a host and no credentials".into());
@@ -312,6 +325,75 @@ pub fn redirect_location(status: u16, upstream: &reqwest::header::HeaderMap, red
     v.to_str().ok().map(str::to_string)
 }
 
+const HTTP_OFF_TAILNET: &str =
+    "a plain http:// address must be a machine on your tailnet, where Tailscale encrypts the traffic; use https:// for anything else";
+
+/// True for a Tailscale address: 100.64.0.0/10 or fd7a:115c:a1e0::/48.
+pub fn tailnet_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => v.octets()[0] == 100 && (v.octets()[1] & 0xc0) == 64,
+        std::net::IpAddr::V6(v) => match v.to_ipv4_mapped() {
+            Some(v4) => tailnet_ip(std::net::IpAddr::V4(v4)),
+            None => v.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+        },
+    }
+}
+
+/// The HTTP client for a request to `url`. https uses the shared client.
+/// Plain http is allowed only to a machine on the tailnet: every address the
+/// name resolves to must be a tailnet address, and the connection is pinned
+/// to the one checked, so a later DNS answer can't send the key elsewhere.
+pub async fn client_for(http: &reqwest::Client, url: &Url) -> Result<reqwest::Client, String> {
+    #[cfg(test)]
+    if test_fakes::allowed(url) {
+        return Ok(http.clone());
+    }
+    match url.scheme() {
+        "https" => return Ok(http.clone()),
+        "http" => {}
+        _ => return Err("only https and http addresses are supported".into()),
+    }
+    let host = url.host_str().ok_or("the address has no host")?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((bare, port)))
+        .await
+        .map_err(|_| format!("couldn't look up {host}"))?
+        .map_err(|_| format!("couldn't look up {host}"))?
+        .collect();
+    let Some(&addr) = addrs.first() else {
+        return Err(format!("couldn't look up {host}"));
+    };
+    if !addrs.iter().all(|a| tailnet_ip(a.ip())) {
+        return Err(format!("{host} isn't on your tailnet: {HTTP_OFF_TAILNET}"));
+    }
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .resolve(bare, addr)
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent(concat!("agentvault/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("couldn't set up the connection: {e}"))
+}
+
+/// The tests' fake providers, which listen on plain http on this machine.
+#[cfg(test)]
+pub mod test_fakes {
+    use std::{collections::HashSet, sync::Mutex};
+    static FAKES: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+    pub fn register(addr: std::net::SocketAddr) {
+        FAKES.lock().unwrap().get_or_insert_with(HashSet::new).insert(addr.to_string());
+    }
+
+    pub fn allowed(url: &url::Url) -> bool {
+        let Some(host) = url.host_str() else { return false };
+        let key = format!("{host}:{}", url.port_or_known_default().unwrap_or(0));
+        FAKES.lock().unwrap().as_ref().is_some_and(|f| f.contains(&key))
+    }
+}
+
 /// Addresses the vault never fetches a download link from: its own machine,
 /// the tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48), local networks and
 /// other special ranges. A provider's redirect must not reach your machines.
@@ -423,6 +505,7 @@ pub async fn send(
     body: Bytes,
 ) -> Result<(reqwest::Response, Duration), String> {
     let m = reqwest::Method::from_bytes(method.as_str().as_bytes()).map_err(|_| "bad method".to_string())?;
+    let http = client_for(http, &url).await?;
     let mut rb = http.request(m, url);
     for (k, v) in &headers {
         rb = rb.header(k.as_str(), v.as_bytes());
@@ -868,7 +951,13 @@ mod tests {
     #[test]
     fn base_url_validation() {
         assert!(validate_base_url("https://api.x.com").is_ok());
-        assert!(validate_base_url("http://api.x.com").is_err());
+        assert!(validate_base_url("ftp://api.x.com").is_err());
+        // Plain http: tailnet addresses only. A name is checked when used.
+        assert!(validate_base_url("http://127.0.0.1:8000").is_err());
+        assert!(validate_base_url("http://192.168.1.5/").is_err());
+        assert!(validate_base_url("http://100.101.102.103:8000").is_ok());
+        assert!(validate_base_url("http://[fd7a:115c:a1e0::1]:8000").is_ok());
+        assert!(validate_base_url("http://some-machine:8000").is_ok());
         assert!(validate_base_url("https://user:pw@api.x.com").is_err());
         assert!(validate_base_url("https://api.x.com/?k=1").is_err());
         assert!(validate_base_url("javascript:alert(1)").is_err());
@@ -982,6 +1071,43 @@ mod tests {
         assert!(is_event_stream(&h));
         h.insert(reqwest::header::CONTENT_TYPE, "application/json".parse().unwrap());
         assert!(!is_event_stream(&h));
+    }
+
+    #[test]
+    fn tailnet_addresses() {
+        for ip in [
+            "100.64.0.1",
+            "100.79.22.38",
+            "100.127.255.254",
+            "fd7a:115c:a1e0::5",
+            "::ffff:100.100.1.1",
+        ] {
+            assert!(tailnet_ip(ip.parse().unwrap()), "{ip} is on the tailnet");
+        }
+        for ip in [
+            "100.63.255.255",
+            "100.128.0.1",
+            "127.0.0.1",
+            "192.168.1.1",
+            "8.8.8.8",
+            "fd7a:115c:a1e1::1",
+            "::1",
+        ] {
+            assert!(!tailnet_ip(ip.parse().unwrap()), "{ip} is not on the tailnet");
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_http_goes_only_to_the_tailnet() {
+        let http = reqwest::Client::new();
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(client_for(&http, &u("https://api.example.com/")).await.is_ok());
+        assert!(client_for(&http, &u("http://100.101.102.103:8000/")).await.is_ok());
+        assert!(client_for(&http, &u("http://[fd7a:115c:a1e0::1]:8000/")).await.is_ok());
+        for bad in ["http://127.0.0.1:1/", "http://localhost:1/", "http://10.0.0.1/"] {
+            let e = client_for(&http, &u(bad)).await.unwrap_err();
+            assert!(e.contains("tailnet"), "{bad}: {e}");
+        }
     }
 
     #[test]

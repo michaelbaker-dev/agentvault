@@ -308,6 +308,17 @@ pub async fn verify_with_provider(http: &reqwest::Client, v: &Verify, url: url::
         return fail(json!({"status": "error", "error": "bad auth spec"}), 500, Duration::ZERO);
     };
     let method = reqwest::Method::from_bytes(v.method.as_bytes()).unwrap_or(reqwest::Method::GET);
+    // A self-hosted service on plain http is reached only on the tailnet.
+    let http = match crate::proxy::client_for(http, &url).await {
+        Ok(c) => c,
+        Err(e) => {
+            return fail(
+                json!({"status": "unreachable", "error": e, "checked_at": now_ms()}),
+                502,
+                Duration::ZERO,
+            );
+        }
+    };
     let mut rb = http.request(method, url).timeout(VERIFY_TIMEOUT);
     for (k, val) in v.headers {
         rb = rb.header(*k, *val);

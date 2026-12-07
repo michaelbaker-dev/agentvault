@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Self-hosted services on your tailnet over plain http.** A key's base URL can now be `http://` when the machine is on your tailnet (for example a local model server at `http://model-server:8000`), since Tailscale already encrypts that traffic. Every address the name resolves to must be a tailnet address (100.64.0.0/10 or fd7a:115c:a1e0::/48), and the connection is pinned to the address checked; plain http to anywhere else is still refused.
+
 - **Streamed replies through the proxy arrive as they're sent.** The proxy used to hold back roughly a key's length at the end of every chunk, in case a key was split across two, so on a stream that stays open (server-sent events, hosted MCP servers) each event waited for the next one. It now holds back only bytes that could be the start of a key.
 - **Event streams aren't cut off when they go quiet.** A reply that is a server-sent event stream stays open as long as the caller keeps it; other replies still end after 3 minutes without data, and a provider still has 3 minutes to start its reply.
 

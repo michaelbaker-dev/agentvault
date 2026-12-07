@@ -961,7 +961,7 @@
           "fieldset",
           {},
           h("legend", { text: "Proxy (optional)" }),
-          field("f-base", "Base URL", base, "Where /v1/proxy/" + m.name + "/… requests go. Must be https."),
+          field("f-base", "Base URL", base, "Where /v1/proxy/" + m.name + "/… requests go. https, or http:// to a machine on your tailnet."),
           field("f-auth", "How the key is sent", authSpec, "bearer, basic, basic:<part>, header:<name>, query:<param> or headers:<Name>={part};…"),
         ),
       );
